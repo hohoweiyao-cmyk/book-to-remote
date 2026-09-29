@@ -7,7 +7,46 @@ WorkBuddy Skill：从 Z-Library 下载电子书，并导入微信读书（WeRead
 > mv ~/.workbuddy/skills/zlibrary-to-weread-kindle-wechatreader ~/.workbuddy/skills/book-to-remote
 > ```
 
-一条链路打通：**搜书下载 → 文件验证 → 微信读书导入 → Kindle 导入（邮件优先，网页兜底）**。
+一条链路打通：**搜书下载 → 文件验证 → 微信读书导入 → Kindle 导入（仅邮箱投送）**。
+
+---
+
+## 更新点（2026-09-30）：登录常态化 + 移除网页投送 + 内容体检
+
+一次全面代码审计 + 一次真实投书任务后的修订。
+
+### 1. 登录常态化：修掉「每次都要重新登录」的根因
+
+`ensureBrowser()` 每次拉起实例前会 `syncCookies()` **无条件覆盖**专用 profile 的 Cookies
+（实测 mtime 被改写），等于每轮任务都把用户在专用实例里登录的会话抹掉一次。
+—— 文档里承诺的「登录一次长期有效」，在代码上从未成立过。
+
+- 自动路径发现已有 Cookies 就跳过；只有显式 `sync-cookies` 才强制覆盖（且命令自带警告）
+- Z-Library 的 cookie 注入补上 `max-age`（原来是 session cookie，标签一关就没）
+- `cmdLogin` 补 `showWindow`（登录页原来被挪到屏外，用户根本看不见）
+
+### 2. Kindle 只保留邮箱投送
+
+`Send to Kindle` 网页投送整体移除（`stk-drop.mjs` 已删）。它依赖亚马逊登录态与页面 DOM 结构，
+拖放区选择器每次改版都可能失效，属静默失败高发区。现在超限文件**明确失败并建议换更小版本**，不降级。
+
+### 3. 新增 `scripts/book-inspect.mjs`：内容体检（本次真实踩坑的产物）
+
+一本 2.91MB 的《斗破苍穹》**容器校验全过**（`ocf_container`，大小也与服务端声明一致），
+拆开才发现目录只到第 81 章（全本 1600+ 章）、末章文件是空的、内嵌下载站广告。
+—— **容器完整 ≠ 内容完整**。现在这一步脚本化，并内置进 `verify-ebook.mjs` 的 `content` 字段。
+
+判定刻意保守：强信号（末章空 / 第三方下载站标记 / 正文字数 <2000）才判失败；
+「没有完本标记」「短篇幅」只提示。词表也调过——正版书末章的作者新书感言常被误判成广告。
+
+### 4. 顺带修掉的实测缺陷
+
+| 缺陷 | 实测证据 | 修后 |
+|---|---|---|
+| `connect()` 握手 timer 未 clearTimeout，每条 CDP 命令白挂 10s | `tabs` 10.075s、`eval` 10.102s（实际工作 <0.1s） | 热路径 **0.096s** |
+| 半死实例（端口 LISTEN 但 CDP 无响应）关不掉，单例锁又挡住重拉 → 整条链路死锁 | 审计中真实遇到 | SIGTERM→SIGKILL 兜底 |
+| 域名探测在 `document.body` 还是 null 时读 innerText，把可用的 `z-lib.sk` 误跳过 | 首选域被白白跳过 | 等 `readyState==='complete'`，search 16.5s→7.2s |
+| 发信时凭 `check` 的脱敏显示猜收件地址 | 真的发错了一封到不存在的地址 | 新增 `zlib-cdp.mjs kindle-to` 输出明文，写进硬规则禁止猜 |
 
 ---
 

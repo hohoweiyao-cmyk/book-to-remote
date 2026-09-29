@@ -37,7 +37,7 @@ import path from 'node:path';
 import { inspectContainer, sha256 } from './ebook-format.mjs';
 import {
   ensureBrowser, health, newTab as pnew, evalIn as peval, navigate as pnav,
-  closeTab as pclose, getDownloadDir, hideWindows,
+  closeTab as pclose, getDownloadDir, hideWindows, showWindow,
 } from './cdp.mjs';
 
 // ---------------- 路径与常量 ----------------
@@ -107,10 +107,18 @@ async function probeAndPickDomain(target) {
   for (const d of order) {
     try {
       await pnav(target, `https://${d}/`);
-      await new Promise((r) => setTimeout(r, 3500));
+      // 等页面真正就绪再取值：刚 navigate 完 document.body 可能还是 null，直接读 innerText 会抛
+      // TypeError，被下面的 catch 当成「该域不可用」而跳过（2026-09-30 实测：首选域 z-lib.sk
+      // 因此被白白跳过，多花一轮探测，还可能误判到次优域名）。
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        try {
+          if (await peval(target, `(document.readyState || '')`) === 'complete') break;
+        } catch { /* 导航瞬间的执行上下文销毁，下一轮再试 */ }
+      }
       const info = JSON.parse(await peval(target, `JSON.stringify({
-        title: document.title,
-        text: (document.body.innerText || '').slice(0, 3000)
+        title: document.title || '',
+        text: (document.body && document.body.innerText || '').slice(0, 3000)
       })`));
       const t = info.title || '';
       const body = info.text || '';
@@ -134,12 +142,16 @@ async function openSession() {
   if (!domain) { await pclose(target); throw new Error('没有可用域名：请确认浏览器能访问 z-library（可能需要代理）'); }
   if (cfg.domain !== domain) { cfg.domain = domain; saveConfig(cfg); }
 
-  // 注入凭据（cookie 非 HttpOnly，document.cookie 可写）
+  // 注入凭据（cookie 非 HttpOnly，document.cookie 可写）。
+  // ⚠️ 带 max-age（1 年）持久化：session cookie 只活在当前标签页里，标签一关就没了；
+  // 持久 cookie 会写进专用 profile 的 Cookies 库 —— 实例 kill/重启后登录态仍在，
+  // 这是「登录一次、长期有效」的一环。值经 JSON.stringify 插值，防特殊字符破坏表达式。
   const { remix_userid: uid, remix_userkey: key } = cfg.credentials;
   if (!uid || !key) { await pclose(target); throw new Error('缺少凭据：请先执行 `login`（浏览器登录一次）或 `import-app`（本机已装 Z-Library.app 时）'); }
   await peval(target, `(() => {
-    document.cookie = 'remix_userid=${uid}; path=/; domain=.${domain}; secure; SameSite=Lax';
-    document.cookie = 'remix_userkey=${key}; path=/; domain=.${domain}; secure; SameSite=Lax';
+    const uid = ${js(String(uid))}, key = ${js(String(key))};
+    document.cookie = 'remix_userid=' + uid + '; path=/; domain=.${domain}; secure; SameSite=Lax; max-age=31536000';
+    document.cookie = 'remix_userkey=' + key + '; path=/; domain=.${domain}; secure; SameSite=Lax; max-age=31536000';
     return 'ok';
   })()`);
   return { target, domain };
@@ -163,6 +175,12 @@ async function api(target, domain, p, body) {
   try { parsed = JSON.parse(raw); } catch { throw new Error('eapi 响应无法解析：' + String(raw).slice(0, 200)); }
   let data;
   try { data = JSON.parse(parsed.body); } catch { throw new Error(`eapi 返回非 JSON（HTTP ${parsed.status}）：` + String(parsed.body).slice(0, 200)); }
+  // 401/403 要单独说清：这是「凭据失效」，处置是重新 login 一次，而不是「换域名/稍后再试」。
+  // 不给这条提示的话，用户只会看到一个泛泛的接口错误，无从判断下一步。
+  if (parsed.status === 401 || parsed.status === 403) {
+    throw new Error(`eapi HTTP ${parsed.status} —— 凭据已失效（服务端轮换或改过密码）。`
+      + '处置：跑 `node zlib-cdp.mjs login` 重新登录一次（登录态会持久化，之后长期有效）。');
+  }
   if (parsed.status >= 400) throw new Error(`eapi HTTP ${parsed.status}：` + JSON.stringify(data).slice(0, 200));
   return data;
 }
@@ -487,11 +505,16 @@ async function cmdLogin() {
   await ensureReady();
   const target = await pnew('about:blank');
   const domain = (await probeAndPickDomain(target)) || 'z-lib.sk';
-  log('\n我已在【专用 Chrome 实例】里打开 z-library 标签页（后台，不抢焦点）：');
+  // 把窗口挪回屏幕内并置顶：new 建的是后台标签、窗口默认被挪在屏外（left:-10000），
+  // 不主动 show 的话用户根本看不见登录页（2026-09-30 审计确认的可用性缺陷）。
+  await showWindow(target);
+  log('\n我已在【专用 Chrome 实例】里打开 z-library 登录页，并把窗口移到了屏幕上：');
   log(`  https://${domain}/`);
   log('\n注意：这是独立 profile 的窗口，不是你日常那个 Chrome。');
-  log('请切到该窗口完成登录，登录完成后我会自动抓取凭据并保存到本机。');
-  log('（凭据存在 ~/.workbuddy/zlibrary/config.local.json）\n');
+  log('请在该窗口完成登录，登录完成后我会自动抓取凭据并保存到本机。');
+  // 凭据两处持久：① ~/.workbuddy/zlibrary/config.local.json（每次会话自动注入）；
+  // ② 你登录时服务端下发的 cookie 本身带有效期，落在专用 profile 里长期有效。
+  log('（凭据存在 ~/.workbuddy/zlibrary/config.local.json，登录一次之后无需再登录）\n');
   // 这一步刻意不调 hideWindows()：窗口得留在屏幕上让用户能看见并登录。
 
   const t0 = Date.now();
@@ -692,12 +715,34 @@ function cmdLibrary(argv) {
   }
 }
 
+/**
+ * 打印可直接用于发信的 Kindle 收件地址（明文）。
+ *
+ * 为什么单开一个命令（2026-09-30 事故）：`check` / `setup` 出于安全只显示脱敏值
+ * （`xxx***@kindle.com`）。有一次凭这个脱敏显示去推断完整地址，拼出了一个不存在的
+ * 收件人并发了一封 —— 脱敏值不足以还原地址，也不该由任何人去「猜」。
+ * 发信前一律跑这个命令取明文，别再用眼睛补全。
+ */
+function cmdKindleTo() {
+  const cfg = loadConfig();
+  if (!cfg.kindle_email) {
+    warn('本地配置里还没有 Kindle 收件地址。');
+    log('  先写入：node zlib-cdp.mjs setup --kindle-email <你的>@kindle.com');
+    log('  或从亚马逊个人文档设置页抓取（见 SKILL.md 7A-0.1）');
+    return 1;
+  }
+  // 只输出地址本身，方便 `to=$(node ... kindle-to)` 直接取用
+  log(cfg.kindle_email);
+  return 0;
+}
+
 // ---------------- 入口 ----------------
 
 const [cmd, ...argv] = process.argv.slice(2);
 const table = {
   check: cmdCheck, setup: cmdSetup, login: cmdLogin, 'import-app': cmdImportApp,
   search: cmdSearch, download: cmdDownload, library: cmdLibrary,
+  'kindle-to': cmdKindleTo,
 };
 
 if (!cmd || !table[cmd]) {
@@ -714,6 +759,7 @@ if (!cmd || !table[cmd]) {
                                  · 原子发布，目标已存在默认报错不覆盖（--overwrite 才覆盖）
                                  · 本地已有同一本则跳过，不消耗每日额度（--force 强制重下）
   library                        列出已下载书目与溯源信息（sha256 / 来源 id / 校验级）
+  kindle-to                      打印 Kindle 收件地址明文（**发信前取它，别猜**）
 
 说明：凭据、Kindle 地址与书库索引只写在本机，不会进入 skill 仓库。
   私有配置: ${CONFIG_PATH}

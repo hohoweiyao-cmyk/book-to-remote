@@ -14,8 +14,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 export const UNZIP = '/usr/bin/unzip';
-export const MAX_KINDLE_WEB = 200 * 1024 * 1024;
-export const MAX_KINDLE_MAIL = Math.round(5.25 * 1024 * 1024);   // 实测的邮件附件真实上限
+export const MAX_KINDLE_MAIL = Math.round(5.25 * 1024 * 1024);   // 实测的邮件附件真实上限（Kindle 投送唯一通道）
 
 /** 各内容容器允许的扩展名。用于发现「扩展名说谎」，而不是拿扩展名当判据。 */
 export const ALLOWED_EXT = {

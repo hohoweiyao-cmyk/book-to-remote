@@ -70,6 +70,8 @@ const DEFAULTS = {
 // 最近一次 CDP 活动的时间戳，供看门狗判断实例是否已空闲
 const ACTIVITY_PATH = path.join(CONFIG_DIR, 'last-activity');
 const WATCHDOG_PID_PATH = path.join(CONFIG_DIR, 'watchdog.pid');
+// 本文件拉起的专用实例主进程 pid（kill 的信号兜底用，见 releaseInstance）
+const INSTANCE_PID_PATH = path.join(CONFIG_DIR, 'instance.pid');
 
 // 刻意不 return：process.stdout.write 返回布尔值，透传出去会被赋给 process.exitCode 而报警
 export const log = (m) => { process.stdout.write(m + '\n'); };
@@ -245,8 +247,15 @@ export function findSourceRoot() {
  * 只在专用实例【没在跑】时执行：Chrome 退出时会回写 Cookies，边跑边覆盖会互相冲掉。
  * 迁移的是 Cookies 数据库 —— macOS 上它由 Keychain 的 "Chrome Safe Storage" 加密，
  * 该密钥按应用（而非按 profile）下发，所以同机同应用换个 profile 仍能解密。
+ *
+ * ⚠️ 登录常态化（2026-09-30 修订，实测确认的根因）：
+ *   专用 profile 一旦有了自己的 Cookies（用户在专用实例里登录过 Z-Library/微信读书/亚马逊），
+ *   自动路径【绝不能再覆盖它】—— 每轮任务结束 kill 实例、下轮拉起前都跑一次 syncCookies，
+ *   无条件覆盖等于把「在专用实例里登录一次、长期有效」变成永远不成立，用户被迫每轮重登。
+ *   因此：force=false（ensureBrowser 自动路径）时，目标已有 Cookies 就跳过；
+ *   只有用户显式跑 `sync-cookies` 命令（force=true）才允许覆盖式重迁。
  */
-export function syncCookies({ verbose = true } = {}) {
+export function syncCookies({ verbose = true, force = false } = {}) {
   const cfg = loadConfig();
   // 文件级复制只在同一 app 身份内有效（cookie 密钥存在 Keychain，条目名由 app 身份决定）。
   // Playwright 自带的 Chromium 与日常 Chrome 的密钥不同，复制过去也解不开，白费一次拷贝。
@@ -276,21 +285,38 @@ export function syncCookies({ verbose = true } = {}) {
   }
   const srcDir = path.join(root, srcName);
   const dstDir = path.join(cfg.profile_dir, 'Default');
+
+  // ★ 登录常态化核心：专用 profile 已有自己的 Cookies 时不覆盖（除非显式 force）
+  const dstCookies = path.join(dstDir, 'Cookies');
+  if (!force && existsSync(dstCookies) && statSync(dstCookies).size > 0) {
+    if (verbose) log('· 专用 profile 已有登录态，跳过自动迁移（保护实例内的登录，不覆盖）。');
+    if (verbose) log('  要用日常 Chrome 的最新登录态覆盖重迁，显式跑 `node cdp.mjs sync-cookies`（实例须已停止）。');
+    return false;
+  }
   mkdirSync(path.join(dstDir, 'Network'), { recursive: true });
 
   let n = 0;
-  for (const f of ['Cookies', 'Cookies-journal', 'Local State']) {
+  for (const f of ['Cookies', 'Cookies-journal']) {
     const s = path.join(srcDir, f);
     if (!existsSync(s)) continue;
     copyFileSync(s, path.join(dstDir, f));
     n++;
   }
-  // Local Storage 只在首次部署时整体搬一次（可能上百 MB，不适合每次都同步）
-  const srcLS = path.join(srcDir, 'Local Storage');
-  const dstLS = path.join(dstDir, 'Local Storage');
+  // Local State 位于 user-data-dir 根目录（不是 profile 目录）——旧版从 srcDir 找它属于死代码。
+  // 只补缺、不覆盖：Windows 上它含 cookie 加密密钥（os_crypt.encrypted_key），覆盖已有实例的
+  // Local State 可能让该 profile 已存的 cookie 全部解不开；macOS 上无影响，但同样没理由覆盖。
+  const srcLS = path.join(root, 'Local State');
+  const dstLS = path.join(cfg.profile_dir, 'Local State');
   if (existsSync(srcLS) && !existsSync(dstLS)) {
-    mkdirSync(path.dirname(dstLS), { recursive: true });
-    cpR(srcLS, dstLS);
+    copyFileSync(srcLS, dstLS);
+    n++;
+  }
+  // Local Storage 只在首次部署时整体搬一次（可能上百 MB，不适合每次都同步）
+  const srcLS2 = path.join(srcDir, 'Local Storage');
+  const dstLS2 = path.join(dstDir, 'Local Storage');
+  if (existsSync(srcLS2) && !existsSync(dstLS2)) {
+    mkdirSync(path.dirname(dstLS2), { recursive: true });
+    cpR(srcLS2, dstLS2);
     n++;
   }
   if (verbose && n) log(`✓ 已从日常 Chrome 的「${srcName}」迁移 ${n} 项登录态`);
@@ -393,6 +419,9 @@ function launch() {
   } catch {}
   const p = spawn(bin, args, { detached: true, stdio });
   p.unref();
+  // 记下主进程 pid 兜底用：实例可能进入「端口在 LISTEN 但 CDP 无响应」的半死状态
+  // （2026-09-30 实测到过），此时 Browser.close 发不出去，只能靠信号终止。
+  try { writeFileSync(INSTANCE_PID_PATH, String(p.pid)); } catch {}
   startWatchdog();
 }
 
@@ -464,17 +493,52 @@ async function cmdWatchdog(argv) {
   }
 }
 
-/** SingletonLock 指向的 pid —— 仅当该进程确实还活着时才返回（陈旧锁不算） */
+/**
+ * SingletonLock 指向的 pid —— 仅当该进程确实还活着时才返回（陈旧锁不算）。
+ * macOS/Linux 上 SingletonLock 是指向 "host-<pid>" 的符号链接；
+ * Windows 上它是普通文件，内容形如 "<pid>" 或 "pid@host"。两种都读。
+ */
 function liveSingletonPid() {
   const cfg = loadConfig();
+  let raw = null;
   try {
-    const t = readlinkSync(path.join(cfg.profile_dir, 'SingletonLock'));   // "host-<pid>"
-    const pid = Number(t.split('-').pop());
-    if (!Number.isInteger(pid) || pid <= 0) return null;
-    process.kill(pid, 0);                                                  // 存活探测
-    return pid;
-  } catch { return null; }
+    raw = readlinkSync(path.join(cfg.profile_dir, 'SingletonLock'));       // "host-<pid>"
+  } catch {
+    try {
+      raw = readFileSync(path.join(cfg.profile_dir, 'SingletonLock'), 'utf8').trim();  // "<pid>" / "pid@host"
+    } catch { return null; }
+  }
+  const pid = Number(String(raw).split('@')[0].split('-').pop());
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try { process.kill(pid, 0); } catch { return null; }                     // 存活探测
+  return pid;
 }
+
+/**
+ * 专用实例的 pid 与「证据强度」。供 kill 的信号兜底用。
+ *
+ * 误杀用户日常 Chrome 是不可接受的事故，所以这里要求证据：
+ *   certain=true  —— 单例锁（位于专用 profile 目录内，只可能属于专用实例）指向该 pid，
+ *                    或有 launch 时写下的 instance.pid 且锁指向同一个 pid。
+ *   certain=false —— 只有 instance.pid 记录且该 pid 活着，但锁已消失（pid 可能已被系统
+ *                    复用给别的进程）。这种情况不自动发信号，只提示。
+ */
+function dedicatedInstancePid() {
+  const lockPid = liveSingletonPid();
+  let recPid = null;
+  try { recPid = Number(readFileSync(INSTANCE_PID_PATH, 'utf8')); } catch {}
+  if (!Number.isInteger(recPid) || recPid <= 0) recPid = null;
+  if (lockPid && recPid && lockPid === recPid) return { pid: lockPid, certain: true, from: 'instance.pid+SingletonLock' };
+  if (lockPid) return { pid: lockPid, certain: true, from: 'SingletonLock' };
+  if (recPid) {
+    try { process.kill(recPid, 0); } catch { return null; }
+    return { pid: recPid, certain: false, from: 'instance.pid（无锁佐证，pid 可能已复用）' };
+  }
+  return null;
+}
+
+/** 进程是否还活着 */
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 /** 端口是否已有人在听。不依赖 HTTP：CDP 忙时 /json/version 会超时，但端口还在 */
 function portListening(port) {
@@ -636,10 +700,12 @@ export async function connect() {
     }
   });
 
+  // ⚠️ 握手成功后必须 clearTimeout：这个 timer 若不清，Promise settle 后它仍占着事件循环，
+  // 进程要白挂满 10 秒才退出（2026-09-30 实测：tabs/eval 每条命令 10.1s，其中实际工作 <0.1s）。
   await new Promise((res, rej) => {
-    ws.addEventListener('open', res, { once: true });
-    ws.addEventListener('error', () => rej(new Error('CDP WebSocket 连接失败')), { once: true });
-    setTimeout(() => rej(new Error('CDP WebSocket 握手超时')), 10000);
+    const timer = setTimeout(() => rej(new Error('CDP WebSocket 握手超时')), 10000);
+    ws.addEventListener('open', () => { clearTimeout(timer); res(); }, { once: true });
+    ws.addEventListener('error', () => { clearTimeout(timer); rej(new Error('CDP WebSocket 连接失败')); }, { once: true });
   });
 
   return {
@@ -887,7 +953,12 @@ async function cmdSyncCookies() {
     warn('先 `node cdp.mjs kill`，再重跑本命令。');
     return 1;
   }
-  return syncCookies({ verbose: true }) ? 0 : 1;
+  // 显式命令 = 用户要求用日常 Chrome 的登录态覆盖重迁。
+  // 注意：这会抹掉专用实例里已登录的会话（登录常态化依赖「不覆盖」，见 syncCookies 注释）。
+  warn('显式 sync-cookies 会用日常 Chrome 的 Cookies 覆盖专用 profile ——');
+  warn('  专用实例里已登录的站点（微信读书/亚马逊等）会回到「未登录」，需要重登一次。');
+  warn('  只在日常 Chrome 里重新登录了某站点、想把新登录态带进专用实例时才用。');
+  return syncCookies({ verbose: true, force: true }) ? 0 : 1;
 }
 
 async function releaseInstance({ quiet = false } = {}) {
@@ -900,16 +971,50 @@ async function releaseInstance({ quiet = false } = {}) {
   // 只 sleep 1.5s 就返回是错的：紧接着的 ensureBrowser/launch 会 spawn 一个同 profile 的新
   // Chrome，撞上仍在退出中的旧实例的单例锁 → 新进程启动即 CHECK 崩溃，macOS 弹「意外退出」。
   // 2026-09-17 实测到过一次（21:02:23 崩溃 / 21:02:53 才拉起成功）。
+  // cdp 为 null = CDP 已不响应（Browser.close 没发出去），没有「优雅退出中」这回事，
+  // 不必等满 8s —— 半死状态下每次 isUp() 都要等 2.5s 超时，白等三轮毫无意义。
+  const waitMs = cdp ? 8000 : 1500;
   const t0 = Date.now();
-  while (Date.now() - t0 < 20000) {
+  while (Date.now() - t0 < waitMs) {
     await sleep(500);
     if (!(await isUp()) && !liveSingletonPid()) break;
   }
+
+  // ── 信号兜底（2026-09-30 新增）──────────────────────────────────────────
+  // 实例可能进入「端口在 LISTEN 但 CDP 完全不响应」的半死状态（实测到过：connect() 握手超时、
+  // Browser.close 发不出去，等满 8s 仍存活）。此时旧版只能报「实例仍在运行，可手动退出」——
+  // 而单例锁同时阻止重新拉起，于是整条链路死锁：kill 关不掉、拉起被拒、用户 Chrome 也被挡住。
+  // 兜底：对专用实例 pid 先 SIGTERM、必要时 SIGKILL。证据不足（pid 可能已被复用）时不自动动手。
+  if ((await isUp()) || liveSingletonPid()) {
+    const t = dedicatedInstancePid();
+    if (t?.certain) {
+      if (!quiet) log(`· 实例未响应 CDP，信号兜底终止 pid ${t.pid}（依据：${t.from}）`);
+      try { process.kill(t.pid, 'SIGTERM'); } catch {}
+      // 只探 pid 存活（本地瞬时）。半死实例上 isUp() 每次要等 2.5s 超时，不该放进轮询条件。
+      const t1 = Date.now();
+      while (Date.now() - t1 < 5000 && pidAlive(t.pid)) await sleep(300);
+      if (pidAlive(t.pid)) {
+        try { process.kill(t.pid, 'SIGKILL'); } catch {}
+        if (!quiet) log(`  ↳ SIGTERM 无效，已 SIGKILL`);
+        const t2 = Date.now();
+        while (Date.now() - t2 < 3000 && pidAlive(t.pid)) await sleep(300);
+      }
+    } else if (!quiet && t) {
+      warn(`实例可能仍在运行，但证据不足以安全终止（${t.from}）—— 不敢自动杀，避免误伤别的进程。`);
+      warn(`  确认它不是你的日常浏览器后手动处理：kill ${t.pid}`);
+    }
+  }
+
+  // 清残留：锁可能留在盘上（进程被 SIGKILL 时来不及清），留着会挡住下次拉起
   const owner = liveSingletonPid();
+  if (!owner) {
+    try { rmSync(path.join(loadConfig().profile_dir, 'SingletonLock'), { force: true }); } catch {}
+    try { rmSync(INSTANCE_PID_PATH, { force: true }); } catch {}
+  }
   const up = await isUp();
   if (!up) reapWatchdogs();     // 实例真没了，看门狗也没事可做
   if (quiet) return 0;
-  if (up) log('· 实例仍在运行（可能有其它窗口），可手动退出');
+  if (up) log('· 实例仍在运行（无足够证据自动终止），请手动退出 Chrome 或用 Activity Monitor 结束它');
   else if (owner) log(`· 实例已退出，单例锁仍挂在 pid ${owner}（残留，下次拉起会自动接管）`);
   else log('✓ 专用实例已停止 —— Chrome 的应用身份已还给日常浏览器');
   return 0;
@@ -934,14 +1039,14 @@ async function main() {
   check                     环境自检（Chrome / profile / 端口 / 登录态来源）
   bootstrap                 首次部署：建 profile + 迁登录态 + 拉起实例 + 核验三站点
   ensure                    确保实例就绪（没跑就自动拉起）
-  sync-cookies              从日常 Chrome 重新同步登录态（实例须已停止）
+  sync-cookies              覆盖式重迁登录态：用日常 Chrome 的 Cookies 覆盖专用 profile（实例须已停止；会抹掉实例内已登录的会话）
   prune                     清理 profile 里的可再生缓存（实例须已停止）
   kill                      停止专用实例，把 Chrome 的应用身份还给日常浏览器
   watchdog                  内部用：空闲看门狗（实例常驻时自动让位，勿手动调）
   tabs                      列出标签页
   new <url>                 新建后台标签页（不抢焦点），输出 targetId
   eval <target> <expr>      在标签页里求值
-  nav <target> <url>        导航
+  nav <target> <url>        导航（别名 navigate）
   front <target>            把标签页切到前台（会弹窗抢一次焦点，仅登录/卡住时用）
   show <target>             把窗口挪回屏幕内并置顶（需要用户亲自登录/操作时用）
   cookies <target> <url>    列出该站点的 cookie 名（含 httpOnly）
@@ -974,7 +1079,9 @@ async function main() {
     case 'tabs': return log((await listTabs()).map((t) => `${t.id}\t${t.title}\t${t.url}`).join('\n'));
     case 'new': return log(await newTab(argv[0] || 'about:blank'));
     case 'eval': return log(String(await evalIn(argv[0], argv.slice(1).join(' ')))?.slice(0, 4000));
-    case 'nav': await navigate(argv[0], argv[1]); return log('navigated');
+    // 'navigate' 是 'nav' 的别名（函数导出名就叫 navigate，容易记混，两个都收）
+    case 'nav':
+    case 'navigate': await navigate(argv[0], argv[1]); return log('navigated');
     case 'front': await bringToFront(argv[0]); return log('前台');
     case 'show': return log('windowId=' + (await showWindow(argv[0])));
     case 'cookies': return log((await getCookieNames(argv[0], [argv[1]])).join(', '));

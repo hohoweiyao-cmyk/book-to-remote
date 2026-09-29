@@ -100,19 +100,19 @@ const score = (b) => {
   if (!a.includes('&') && !a.includes('[') && a.length <= 20) sc += 30;
   // 降权套装/合集/导读/定律类大杂烩标题
   if (/套装|合集|定律|导读|手册|思维|10册|全\d+册/.test(t)) sc -= 60;
-  // 精排小幅加分
-  if (t.includes('精排')) sc += 5;
+  // 刻意不给「精排」加分（2026-09-30 对齐主脚本 zlib-cdp.mjs）：
+  // 民间「精排」本常带公众号广告、封面是手机翻拍（SKILL.md 步骤 3），只作风险提示不作加分项。
   return sc;
 };
 cands.sort((a, b) => score(b) - score(a));
 const book = cands[0];
 console.log(`选定: id=${book.id} hash=${book.hash} ${book.title} | ${book.author} | ${book.year} | ${book.extension} | ${(book.filesize / 1048576).toFixed(1)}MB`);
 
-// 2. 详情拿 dl 链接
+// 2. 详情拿 dl 链接（链接是会话内凭据，不回显 —— 与主脚本 zlib-cdp.mjs 同一纪律）
 const d = await api(`/eapi/book/${book.id}/${book.hash}`);
 const dl = d?.book?.dl;
 if (!dl) throw new Error('详情无 dl 链接');
-console.log('dl:', dl);
+console.log('已取得下载链接（不回显）');
 
 // 3. Playwright 下载（cookie 注入 + 自动过 JS 盾）
 // 优先真实 Chrome 非无头（过反爬更稳），失败回退内置 chromium

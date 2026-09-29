@@ -6,7 +6,7 @@
  * 当成书投出去。
  *
  * 用法:
- *   node verify-ebook.mjs <file> [--expect-size <bytes>] [--size-tolerance <0..1>]
+ *   node verify-ebook.mjs <file> [--expect-size <bytes>] [--size-tolerance <0..1>] [--no-content]
  *
  * 输出 JSON:
  *   {
@@ -16,8 +16,16 @@
  *     size, sha256,
  *     validation,             // 校验分级，绝不谎报
  *     size_check,             // 与服务端声明大小的比对结果（未传 --expect-size 时为 null）
- *     issues[], routing{}, targets{}
+ *     content,                // 内容体检：章数/字数/目录数/末章结尾/广告词（--no-content 时为 null）
+ *     issues[], routing{weread, kindle_mail}, targets{}
  *   }
+ *
+ * 为什么还要「内容体检」（2026-09-30 加）：容器校验全过的一本《斗破苍穹》
+ * （ocf_container + 大小与服务端一致），拆开才发现只有 81 章、末章空、内嵌下载站广告。
+ * 容器完整 ≠ 内容完整，所以体积/哈希都对得上也可能是一坨废品。
+ *
+ * Kindle 投送路由只有一条：kindle_mail（邮箱投送，附件上限 ~5.25MB）。
+ * 超限文件 routing.kindle_mail=false 且 issues 给出「换更小版本」的明确建议 —— 不降级、不静默。
  *
  * 校验分级（validation）：
  *   ocf_container  EPUB 容器结构完整（mimetype 正确 + container.xml 存在 + CRC 全通过）
@@ -33,12 +41,12 @@
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
-  ALLOWED_EXT, MAX_KINDLE_WEB, MAX_KINDLE_MAIL,
+  ALLOWED_EXT, MAX_KINDLE_MAIL,
   inspectContainer, sha256,
 } from './ebook-format.mjs';
+import { inspectContent } from './book-inspect.mjs';
 
 const WE_READ_OK = ['epub', 'mobi', 'azw3', 'txt', 'pdf', 'doc', 'docx', 'umd'];
-const KINDLE_WEB_OK = ['epub', 'pdf', 'doc', 'docx', 'txt'];   // Send to Kindle 网页版禁 mobi/azw3
 const KINDLE_MAIL_OK = ['epub', 'pdf', 'doc', 'docx'];
 
 function main() {
@@ -103,23 +111,41 @@ function main() {
     out.issues.push(`扩展名 .${out.ext} 与实际内容(${out.format})不一致 —— 请确认是否下错文件`);
   }
 
-  // --- 4) 体积 ---
-  if (st.size > MAX_KINDLE_WEB) {
-    out.issues.push(`超过 Send to Kindle 网页版 200MB 上限（${(st.size / 1048576).toFixed(0)}MB）`);
+  // --- 4) 体积（Kindle 仅邮箱投送一条通道：超限 = 明确失败，不静默降级） ---
+  if (contentOk && KINDLE_MAIL_OK.includes(out.format) && st.size > MAX_KINDLE_MAIL) {
+    out.issues.push(`超过 Kindle 邮件附件上限 ~5.25MB（实际 ${(st.size / 1048576).toFixed(2)}MB）`
+      + ' —— Kindle 仅支持邮箱投送，请改选更小体积的版本（不同版本体积差异常很大，回 search 重选）');
   }
   if (contentOk && !WE_READ_OK.includes(out.format)) out.issues.push(`微信读书可能不支持 .${out.format}`);
 
   // --- 5) SHA-256（供 .source.json 留痕，日后可核对） ---
   out.sha256 = sha256(file);
 
+  // --- 5.5) 内容体检：残本 / 拼装广告本 / 截断（容器校验查不出来的那一类） ---
+  // 只对「容器或魔数判定通过」的文件做，废品没必要再拆一遍。
+  // --no-content 用于只想快速看体积/路由时跳过（大书拆包要几秒）。
+  if (!argv.includes('--no-content') && contentOk) {
+    try {
+      const ci = inspectContent(file);
+      out.content = { ...ci.stats, warnings: ci.warnings };
+      for (const m of ci.issues) out.issues.push(m);
+    } catch (e) {
+      // 体检脚本自己出错 ≠ 文件有问题：只记 warning，不置 ok=false
+      out.content = null;
+      out.content_warning = `内容体检失败（请人工拆包确认）：${e.message}`;
+    }
+  } else {
+    out.content = null;
+  }
+
   // --- 6) 投送路由（集中判定，避免各处各判一套） ---
+  // Kindle 只走邮箱投送（2026-09-30 起：网页投送通道已整体移除，超限不降级、直接失败并给出建议）
   out.routing = {
     weread: contentOk && WE_READ_OK.includes(out.format),
     kindle_mail: contentOk && KINDLE_MAIL_OK.includes(out.format) && st.size <= MAX_KINDLE_MAIL,
-    kindle_web: contentOk && KINDLE_WEB_OK.includes(out.format) && st.size <= MAX_KINDLE_WEB,
   };
-  // 兼容旧字段
-  out.targets = { weread: out.routing.weread, kindle: out.routing.kindle_web };
+  // 兼容旧字段（targets.kindle 原映射 kindle_web，网页通道移除后改为邮件路由）
+  out.targets = { weread: out.routing.weread, kindle: out.routing.kindle_mail };
 
   out.ok = out.issues.length === 0;
   emit();
