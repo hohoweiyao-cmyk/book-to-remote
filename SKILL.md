@@ -125,14 +125,34 @@ LaunchServices 里注册成「Chrome 的应用实例」。只要它还活着，m
 2. **任务收尾主动释放**：流程最后一步执行 `cdp.mjs kill`（见「步骤 9」）。正常路径下用户
    **完全感觉不到**实例存在过。
 
-**用户报「Chrome 打不开」时的一键处置**：
+**用户报「Chrome 打不开 / 点网址没反应」时的一键处置**：
 
 ```bash
-node "$SKILL/scripts/cdp.mjs" kill     # 释放实例，Chrome 的应用身份立刻还给日常浏览器
+node "$SKILL/scripts/cdp.mjs" doctor    # 体检 + 清理残留进程
 ```
 
-执行后让用户再点一次图标即可；若仍无反应，先确认没有残留实例：
-`ps -eo command | grep "[C]hrome" | grep chrome-cdp`。
+`doctor` 会打印四项状态（CDP 端口 / profile 锁 / pid 记录 / 残留进程），区分「实例正常运行」
+与「残留」，并直接清理。**用户报这类问题时优先跑它**，比直接 `kill` 更能说明问题出在哪。
+只想快速释放仍可用 `cdp.mjs kill`。
+
+**「孤儿进程」—— 释放了但进程没死（2026-10-06 实测事故，务必理解）**：
+
+实例「消失」和进程「真的退出」**不是一回事**。事故现场：pid 57356、`PPID=1`（已被 launchd 收养），
+`ps` 只看得到 `--no-startup-window` 一个参数，而 `instance.pid` / `watchdog.pid` /
+`SingletonLock` **全部为空**、端口 9444 未监听。用户的体感就是「点任何网址浏览器都没反应」。
+
+原因：旧版判定「实例是否还在」只靠三条证据 —— CDP 端口、profile 单例锁、`instance.pid`。
+**实例半死时这三条会同时失效**（Chrome 自己清锁、端口已关、pid 文件被清），于是 `kill`
+和看门狗都判定「已退出」直接返回，把那个仍占着 `com.google.Chrome` 身份的进程丢在身后。
+
+修复：新增 `scanDedicatedProcesses()` —— 以**命令行里出现本实例 profile 绝对路径**为判据
+（这个字符串只可能来自本模块 `launch()`，用户日常 Chrome 绝不会带，因此不会误伤）。
+`kill`、看门狗、`doctor` 三处都补了这一刀，且 `doctor` 的体检与清理逻辑都基于它。
+
+> 顺带记一条实现坑：筛选**主进程**不能靠 `--type=`。Chrome 主进程的命令行里包含它拉起的
+> 所有子进程参数（实测主进程 args 里有 148 处 ` --type=renderer/gpu-process/…`），
+> 按 `--type=` 过滤会把主进程自己滤掉。可靠判据是**父子关系**：主进程被 launchd 收养（`PPID=1`），
+> helper 的 `PPID` 指向主进程。
 
 **⚠️ 半死实例必须用信号兜底（2026-09-30 实测的死锁）**：实例可能进入「端口在 LISTEN 但 CDP
 完全不响应」的状态，此时 `Browser.close` 发不出去、旧版 `kill` 只会打印「实例仍在运行」就返回，
@@ -721,7 +741,10 @@ node "<skill_dir>/scripts/cdp.mjs" kill
   但这不该成为不释放的理由——**默认路径就该是收尾即释放**。
 
 > 若本轮要**连续处理多本书**，可以中途不释放（省几次冷启动），但**整批做完必须补一次 `kill`**。
-> 判断当前是否有实例在跑：`ps -eo command | grep "[C]hrome" | grep chrome-cdp`。
+> 判断当前是否有实例在跑：`node cdp.mjs doctor`（最省事），或
+> `ps -axww -o args= | grep "[c]hrome-cdp/profile"`。
+> 收尾后建议再确认一次：`kill` 会用命令行扫描兜底清理孤儿进程，若它报「仍有残留」并打印出
+> pid，照着 `kill -9 <pid>` 手动处理 —— 那种情况说明 Chrome 处于不可中断状态，会挡住用户浏览器。
 
 ---
 
@@ -766,8 +789,9 @@ node "<skill_dir>/scripts/cdp.mjs" kill
 | 发信后不确定亚马逊收没收 | ① 优先开 `/hz/mycd/.../pdocs/dateDsc/` 云端核验；② 进不去时查发件邮箱收件箱有无拒收通知（无通知 = 弱判定成功）。**别把"已发出"说成"已到 Kindle"** |
 | 需要 Kindle 收件地址 | `node zlib-cdp.mjs kindle-to`（明文）。**禁止**拿 `check` 的脱敏显示（`xxx***@kindle.com`）去猜完整地址——2026-09-30 就这么发错过一封 |
 | 专用实例的窗口冒出来了 | 只可能是手动跑了 `cdp.mjs new`。自动化路径用 `background:true` 建标签，不会出现窗口；`cdp.mjs ensure` 会把窗口移到屏外 |
-| **用户报「点 Chrome 图标没反应 / 浏览器打不开」** | **本 skill 的已知副作用**。专用实例活着时占住了 `com.google.Chrome` 的应用身份，且它无窗口、不响应 reopen，所以点 Dock 什么都不出现（2026-09-20 实测：`open -a` 退出码 0 但新增进程数 0）。**处置：立刻 `node "<skill_dir>/scripts/cdp.mjs" kill`**，然后让用户再点一次，通常立刻就开。根治：任务收尾必须执行「步骤 9」释放实例 |
-| 想确认此刻有没有实例占着 Chrome | `ps -eo command \| grep "[C]hrome" \| grep chrome-cdp`；`lsappinfo info -only pid com.google.Chrome` 看应用身份当前归谁 |
+| **用户报「点 Chrome 图标没反应 / 浏览器打不开 / 点网址没反应」** | **本 skill 的已知副作用**。专用实例活着时占住了 `com.google.Chrome` 的应用身份，且它无窗口、不响应 reopen，所以点 Dock / 点链接什么都不出现。**首选处置：跑 `node "<skill_dir>/scripts/cdp.mjs" doctor`** —— 它一次完成体检与清理，并明确告诉你是否真的是本 skill 造成的。若只想快速释放，跑 `cdp.mjs kill`。根治：任务收尾必须执行「步骤 9」释放实例 |
+| **`kill` 报告「已停止」但浏览器仍打不开** | 遇到过（2026-10-06）：实例进程变成**孤儿** —— CDP 端口已关、profile 锁已被 Chrome 自清、`instance.pid` 也清空，三条判据同时失效，旧版 `kill` 就误判「已退出」直接返回，而那个无窗口进程仍占着应用身份。**现已修复**：`kill` / 看门狗 / `doctor` 都会用命令行扫描兜底（进程命令行里带本实例 profile 绝对路径 = 铁证）。若仍遇到，跑 `doctor`；它会打印出残留 pid 并附 `kill -9 <pid>` 手动指令 |
+| 想确认此刻有没有实例占着 Chrome | `node "<skill_dir>/scripts/cdp.mjs" doctor`（最省事）；或 `ps -axww -o args= \| grep "[c]hrome-cdp/profile"`；`lsappinfo info -only pid com.google.Chrome` 看应用身份当前归谁 |
 | 看门狗误杀正在进行的任务 | 不该发生：TTL 默认 600s，而单次 CDP 空闲实测不超过 ~90s（下载轮询上限）。若确有长任务，临时调大 `idle_release_seconds` 或设 `0` 关闭自动释放 |
 | profile 体积暴涨到几个 G | Chrome 后台偷下端侧模型（`OptGuideOnDeviceModel`，实测 **4.0G**）。启动参数已禁；`cdp.mjs prune` 清理已有缓存 |
 | 域名页显示 `Suspected Phishing` | 该域被 Cloudflare 标记，**不要用**（如 `z-library.ec`）；脚本已剔除，只在候选表里手动加回过才可能遇到 |

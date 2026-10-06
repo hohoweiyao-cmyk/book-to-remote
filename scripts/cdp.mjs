@@ -29,11 +29,12 @@
  *   node cdp.mjs close <target>           关闭标签页
  *   node cdp.mjs sync-cookies             从日常 Chrome 重新同步登录态
  *   node cdp.mjs kill                     停止专用实例（会连带收走所有标签页）
+ *   node cdp.mjs doctor                   体检 + 清理残留进程（浏览器点不开时跑这个）
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, statSync, readdirSync, chmodSync, rmSync, readlinkSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -479,8 +480,16 @@ async function cmdWatchdog(argv) {
   try {
     for (;;) {
       await sleep(interval);
-      // 实例已经不在了（用户自己退出 / 被 kill）→ 收工
-      if (!(await isUp()) && !liveSingletonPid()) return 0;
+      // 实例已经不在了（用户自己退出 / 被 kill）→ 收工。
+      // 但**不能直接 return**：2026-10-06 实测到，实例「消失」和进程「真的退出」不是一回事
+      // —— CDP 端口已关、单例锁已清，但主进程还活着并继续占着 Chrome 的应用身份，
+      // 用户点链接全部无反应。这里补一次命令行扫描收尾，确认没有残留才收工。
+      if (!(await isUp()) && !liveSingletonPid()) {
+        const leftover = forceKillDedicated({ quiet });
+        if (!leftover.length) return 0;
+        if (!quiet) log(`· 实例已停止，但发现 ${leftover.length} 个残留进程，已清理（否则会挡住你的日常浏览器）`);
+        return 0;
+      }
       if (idleSeconds() > ttl) {
         const ttlText = ttl >= 60 ? `${Math.round(ttl / 60)} 分钟` : `${ttl} 秒`;
         log(`· 专用实例已空闲超过 ${ttlText}，自动释放（把 Chrome 的应用身份还给日常浏览器）`);
@@ -539,6 +548,86 @@ function dedicatedInstancePid() {
 
 /** 进程是否还活着 */
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/**
+ * 扫描「命令行里带本实例 profile 路径或调试端口」的 Chrome 主进程。
+ *
+ * 为什么必须有这条兜底（2026-10-06 实测到的一次真实事故）：
+ *
+ *   专用实例被 releaseInstance 释放后，**进程本身有时还活着**，而 CDP 端口已关、
+ *   profile 单例锁已被 Chrome 自己清掉、instance.pid 也被清空。此时：
+ *     - liveSingletonPid() → null（锁没了）
+ *     - portListening()     → false（端口关了）
+ *     - dedicatedInstancePid() → null（没有 pid 记录，也没有锁佐证）
+ *   三条证据同时消失 → kill 和 watchdog 都判定「实例已退出」直接返回。
+ *   但那个进程还挂在系统里，并且**仍在 LaunchServices 里占着 com.google.Chrome 的
+ *   前台应用身份**。它带 --no-startup-window、没有窗口、也不响应 reopen 事件，
+ *   于是用户点任何链接 / 点 Dock 图标都「没反应」——浏览器看起来彻底失灵。
+ *
+ *   事故现场证据：pid 57356，PPID=1（已被 launchd 收养），ps 只看得到
+ *   `--no-startup-window` 一个参数，instance.pid / watchdog.pid / SingletonLock 全空，
+ *   端口 9444 未监听。就是一个既没 CDP、也没锁、也没 pid 记录的纯孤儿。
+ *
+ * 判据是**命令行里出现本实例专属的 profile 绝对路径**——这个字符串只可能来自本模块
+ * 的 launch()，用户自己或日常 Chrome 绝不会带它，因此不会误伤。这也是为什么不能只
+ * 依赖 pid 文件和单例锁：它们会在进程「半死」时全部失效，而这恰恰是最需要收尾的时刻。
+ */
+export function scanDedicatedProcesses() {
+  const cfg = loadConfig();
+  const needle = cfg.profile_dir;
+  if (!needle) return [];
+  let out = '';
+  try {
+    // -axww：-a 带上孤儿（父进程已退出、PPID=1 的残留进程正是本次要清理的对象），
+    // -ww 关闭截断 —— Chrome 命令行很长，默认宽度会把 profile 路径切掉导致匹配不到。
+    out = execFileSync('ps', ['-axww', '-o', 'pid=,ppid=,args='], {
+      encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    });
+  } catch { return []; }
+  const hits = [];
+  for (const line of out.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    const args = m[3];
+    if (!args.includes(needle)) continue;
+    // 必须只保留**主进程**。渲染器 / GPU / 网络服务等 helper 会继承同一套 --user-data-dir
+    // 参数，全量匹配会一次列出 5~6 个噪音进程。
+    //
+    // 判据不能靠命令行：Chrome 主进程的命令行里包含了它自己拉起的**所有子进程的参数**
+    // （实测主进程 args 里就带着 148 处 " --type=renderer/gpu-process/…"），所以按 --type=
+    // 过滤会连主进程一起滤掉。可靠的区别是父子关系 —— 主进程被 launchd 收养（PPID=1）
+    // 且是进程组组长，helper 的 PPID 则指向主进程。
+    if (ppid !== 1) continue;
+    // 双保险：主进程的可执行文件在 Contents/MacOS/ 下且不以 Helper 结尾。
+    if (!/Contents\/MacOS\//.test(args) || /Helper\s*$/.test(args)) continue;
+    hits.push({ pid, ppid, args: args.slice(0, 200) });
+  }
+  return hits;
+}
+
+/**
+ * 收走所有「命令行带本实例 profile」的 Chrome 主进程 —— 不依赖 pid 文件、不依赖单例锁。
+ * 专治 releaseInstance 之后残留的孤儿。返回实际终止的 pid 列表。
+ */
+function forceKillDedicated({ quiet = false } = {}) {
+  const killed = [];
+  for (const { pid } of scanDedicatedProcesses()) {
+    if (!pidAlive(pid)) continue;
+    try { process.kill(pid, 'SIGTERM'); } catch { continue; }
+    // SIGTERM 后 Chrome 通常在 1s 内退出；给 3s 再升级 SIGKILL。
+    const t0 = Date.now();
+    while (Date.now() - t0 < 3000 && pidAlive(pid)) {
+      execFileSync('sleep', ['0.2'], { stdio: 'ignore' });
+    }
+    if (pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    if (!quiet) log(`  ↳ 已终止残留专用实例进程 pid ${pid}（命令行含本实例 profile 路径）`);
+    killed.push(pid);
+  }
+  return killed;
+}
 
 /** 端口是否已有人在听。不依赖 HTTP：CDP 忙时 /json/version 会超时，但端口还在 */
 function portListening(port) {
@@ -1005,6 +1094,16 @@ async function releaseInstance({ quiet = false } = {}) {
     }
   }
 
+  // ── 命令行扫描兜底（2026-10-06 新增）────────────────────────────────────
+  // 上面所有判据都依赖「端口 / 单例锁 / pid 文件」，而这��者会在实例半死时**同时**失效
+  // —— 实测事故就是这么来的：三条证据全空，但进程活着并占着 com.google.Chrome 的身份，
+  // 结果用户的浏览器彻底点不开。命令行里带本实例 profile 绝对路径是唯一不会失效的证据
+  // （它就是本模块 launch() 写进去的），所以在这里无条件补一刀。
+  const leftover = forceKillDedicated({ quiet });
+  if (leftover.length && !quiet) {
+    log(`  ↳ 补充清理：${leftover.length} 个残留专用实例进程（端口/锁/pid 记录均已失效）已终止`);
+  }
+
   // 清残留：锁可能留在盘上（进程被 SIGKILL 时来不及清），留着会挡住下次拉起
   const owner = liveSingletonPid();
   if (!owner) {
@@ -1013,7 +1112,15 @@ async function releaseInstance({ quiet = false } = {}) {
   }
   const up = await isUp();
   if (!up) reapWatchdogs();     // 实例真没了，看门狗也没事可做
+  // 「干净」的判据必须包含命令行扫描：端口/锁/pid 三者全空 ≠ 进程已退出（见 forceKillDedicated 注释）
+  const orphans = scanDedicatedProcesses();
   if (quiet) return 0;
+  if (orphans.length) {
+    warn(`仍有 ${orphans.length} 个专用实例进程存活（pid ${orphans.map((o) => o.pid).join(', ')}）。`);
+    warn('它们会继续占用 Chrome 的应用身份，导致你点链接/Dock 图标没反应。手动处理：');
+    for (const o of orphans) warn(`  kill ${o.pid}`);
+    return 1;
+  }
   if (up) log('· 实例仍在运行（无足够证据自动终止），请手动退出 Chrome 或用 Activity Monitor 结束它');
   else if (owner) log(`· 实例已退出，单例锁仍挂在 pid ${owner}（残留，下次拉起会自动接管）`);
   else log('✓ 专用实例已停止 —— Chrome 的应用身份已还给日常浏览器');
@@ -1021,6 +1128,60 @@ async function releaseInstance({ quiet = false } = {}) {
 }
 
 async function cmdKill() { return releaseInstance(); }
+
+/**
+ * doctor —— 专治「浏览器点不开」这类症状，并顺手做一次健康体检。
+ *
+ * 存在的理由：专用实例和日常 Chrome 是同一个 app bundle，一旦有实例进程残留，
+ * 用户的主观感受就是「浏览器坏了」，但他完全不知道是谁干的、也不知道怎么修。
+ * 这个命令把「诊断 + 修复」合成一步，用户不必再来问。
+ */
+async function cmdDoctor() {
+  const cfg = loadConfig();
+  log('--- 专用实例体检 ---\n');
+  log(`profile: ${cfg.profile_dir}`);
+  log(`端口   : ${cfg.port}`);
+
+  const up = await isUp();
+  const lock = liveSingletonPid();
+  const orphans = scanDedicatedProcesses();
+  let recPid = null;
+  try { recPid = Number(readFileSync(INSTANCE_PID_PATH, 'utf8')); } catch {}
+
+  log(`\nCDP 端口     : ${up ? '正常响应' : '无响应'}`);
+  log(`profile 锁   : ${lock ? `被 pid ${lock} 占用` : '无'}`);
+  log(`pid 记录     : ${recPid ? recPid : '无'}`);
+  log(`残留进程     : ${orphans.length ? orphans.map((o) => o.pid).join(', ') : '无'}`);
+
+  // 关键判断：进程还在 且 CDP 也在响 → 这是正常运行的实例，不是残留。
+  // 只有「进程还在但 CDP 已死」才是真正需要清理的残留 —— 那才是挡住用户浏览器的元凶。
+  const stale = up ? [] : orphans;
+  if (!orphans.length && !up) {
+    log('\n✓ 一切正常，没有残留进程，你的浏览器不受影响。');
+    return 0;
+  }
+  if (up) {
+    log(`\n· 专用实例正在正常运行（pid ${orphans.map((o) => o.pid).join(', ')}）。`);
+    log('  这不是残留，不影响你的浏览器。要收掉它就跑：node cdp.mjs kill');
+    return 0;
+  }
+
+  if (stale.length) {
+    warn(`\n发现 ${stale.length} 个残留的专用实例进程（CDP 已无响应，但进程还活着）。`);
+    warn('它们不带窗口、也不响应 reopen 事件，却仍会在 LaunchServices 里占着');
+    warn('com.google.Chrome 的前台身份 —— 这正是「点网址浏览器没反应」的原因。现在清理…');
+  }
+  const rc = await releaseInstance({ quiet: true });
+  const after = scanDedicatedProcesses();
+  if (after.length) {
+    warn(`\n✗ 仍有 ${after.length} 个进程无法自动终止（pid ${after.map((o) => o.pid).join(', ')}）。`);
+    warn('多半是 Chrome 正处于不可中断状态。请手动结束：');
+    for (const o of after) warn(`  kill -9 ${o.pid}`);
+    return 1;
+  }
+  log('\n✓ 已清理干净，Chrome 的应用身份已还给日常浏览器。现在点链接应该正常了。');
+  return rc;
+}
 
 async function cmdPrune() {
   if (await isUp()) {
@@ -1060,7 +1221,7 @@ async function main() {
 
   // 除「管理实例本身」的命令外，其余命令都自动拉起实例。
   // 否则冷机状态下 `cdp.mjs new` 会直接报「实例未就绪」，破坏「零前置步骤」的承诺。
-  const MANAGES_INSTANCE = new Set(['check', 'bootstrap', 'ensure', 'sync-cookies', 'prune', 'kill', 'watchdog']);
+  const MANAGES_INSTANCE = new Set(['check', 'bootstrap', 'ensure', 'sync-cookies', 'prune', 'kill', 'watchdog', 'doctor']);
   if (cmd && !MANAGES_INSTANCE.has(cmd)) {
     await ensureBrowser({ quiet: true });
     // show 有意让窗口可见。CDP_NO_HIDE=1 供「用户正在手动登录/操作」期间临时关掉自动隐藏，
@@ -1075,6 +1236,7 @@ async function main() {
     case 'sync-cookies': return cmdSyncCookies();
     case 'prune': return cmdPrune();
     case 'kill': return cmdKill();
+    case 'doctor': return cmdDoctor();
     case 'watchdog': return cmdWatchdog(argv);
     case 'tabs': return log((await listTabs()).map((t) => `${t.id}\t${t.title}\t${t.url}`).join('\n'));
     case 'new': return log(await newTab(argv[0] || 'about:blank'));
